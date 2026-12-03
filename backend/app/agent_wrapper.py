@@ -1,6 +1,8 @@
 from app.graph.workflow import multi_agent_graph
 from langchain_core.messages import HumanMessage
+import asyncio
 import json
+import traceback
 from typing import AsyncGenerator
 
 from app.guardrails import strip_links
@@ -61,41 +63,66 @@ async def simulate_agent_thought_process(session_id: str, message: str) -> Async
 
     # We use astream_events to get granular updates
     # v2 API requires version="v2"
-    async for event in multi_agent_graph.astream_events(input_state, config=config, version="v2"):
-        kind = event["event"]
+    #
+    # Everything is wrapped: if the graph raises (Gemini timeout, quota
+    # exhaustion, a bad tool call), an unguarded generator just stops. The SSE
+    # response then closes with no error and no [DONE], the browser's read loop
+    # ends normally, and the guest is left staring at "Consulting AI model..."
+    # forever with nothing in the console. Always send a frame and always
+    # terminate the stream.
+    try:
+        async for event in multi_agent_graph.astream_events(input_state, config=config, version="v2"):
+            kind = event["event"]
 
-        # When a node starts
-        if kind == "on_chat_model_start":
-            yield f"data: {json.dumps({'type': 'thought', 'content': 'Consulting AI model...'})}\n\n"
+            # When a node starts
+            if kind == "on_chat_model_start":
+                yield f"data: {json.dumps({'type': 'thought', 'content': 'Consulting AI model...'})}\n\n"
 
-        elif kind == "on_tool_start":
-            tool_name = event["name"]
-            yield f"data: {json.dumps({'type': 'thought', 'content': f'Executing tool: {tool_name}...'})}\n\n"
+            elif kind == "on_tool_start":
+                tool_name = event["name"]
+                yield f"data: {json.dumps({'type': 'thought', 'content': f'Executing tool: {tool_name}...'})}\n\n"
 
-        elif kind == "on_chat_model_end":
-            # Stream the model's reply when it is plain text (not a tool call).
-            msg = event["data"].get("output")
-            if msg is not None:
-                frame = emit_message(msg)
-                if frame:
-                    yield frame
+            elif kind == "on_chat_model_end":
+                # Stream the model's reply when it is plain text (not a tool call).
+                msg = event["data"].get("output")
+                if msg is not None:
+                    frame = emit_message(msg)
+                    if frame:
+                        yield frame
 
-        elif kind == "on_chain_end" and event.get("metadata", {}).get("langgraph_node"):
-            # A node may append assistant messages that were NOT produced by the chat
-            # model (e.g. the Booking agent's hardcoded confirmation). Those never fire
-            # an on_chat_model_end event, so stream them here. Deduplication by id keeps
-            # model-generated messages from being sent twice.
-            output = event["data"].get("output")
-            messages = output.get("messages") if isinstance(output, dict) else None
-            for msg in messages or []:
-                # Only assistant (AIMessage) text frames; skip tool results and dict messages.
-                if getattr(msg, "type", None) != "ai":
-                    continue
-                frame = emit_message(msg)
-                if frame:
-                    yield frame
-
-    yield "data: [DONE]\n\n"
+            elif kind == "on_chain_end" and event.get("metadata", {}).get("langgraph_node"):
+                # A node may append assistant messages that were NOT produced by the chat
+                # model (e.g. the Booking agent's hardcoded confirmation). Those never fire
+                # an on_chat_model_end event, so stream them here. Deduplication by id keeps
+                # model-generated messages from being sent twice.
+                output = event["data"].get("output")
+                messages = output.get("messages") if isinstance(output, dict) else None
+                for msg in messages or []:
+                    # Only assistant (AIMessage) text frames; skip tool results and dict messages.
+                    if getattr(msg, "type", None) != "ai":
+                        continue
+                    frame = emit_message(msg)
+                    if frame:
+                        yield frame
+    except asyncio.CancelledError:
+        raise  # the guest navigated away; nothing to report
+    except Exception as exc:  # noqa: BLE001 - the guest must never be left hanging
+        print(f"[chat] stream failed for session {session_id}: {exc!r}")
+        traceback.print_exc()
+        yield (
+            "data: "
+            + json.dumps({
+                "type": "message",
+                "content": (
+                    "Sorry — I ran into a problem on my end just then. Please try "
+                    "again, or use the “Talk to a live advisor” button above "
+                    "and someone will help you directly."
+                ),
+            })
+            + "\n\n"
+        )
+    finally:
+        yield "data: [DONE]\n\n"
 
 # check_booking_status() and execute_final_booking() were removed (2026-09-08)
 # along with the endpoints that called them. They returned fabricated
