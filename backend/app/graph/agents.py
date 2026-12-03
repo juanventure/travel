@@ -2,19 +2,30 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage, AIMessage
 from app.graph.state import AgentState
 from app.graph.tools import (
-    search_gds_inventory, search_live_cruises, SEARCH_LIVE_CRUISES_SCHEMA,
+    search_gds_inventory, search_live_cruises, search_live_cruises_tool,
 )
 import asyncio
 import json
 import os
 from datetime import datetime
 
-# Initialize Gemini Model
-llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.2)
+# Initialize Gemini Model.
+# timeout/max_retries matter: without them a stalled or rate-limited Gemini call
+# hangs the whole SSE stream and the guest watches "Consulting AI model..."
+# forever. Bounded here so a failure surfaces as an error instead.
+llm = ChatGoogleGenerativeAI(
+    model="gemini-2.5-flash",
+    temperature=0.2,
+    timeout=float(os.getenv("GEMINI_TIMEOUT_SECONDS", "45")),
+    max_retries=int(os.getenv("GEMINI_MAX_RETRIES", "2")),
+)
 
-# Tool-enabled LLM for the Inventory Agent. The raw JSON schema is registered so
-# the model can pause generation and request a live web search.
-inventory_llm = llm.bind_tools([SEARCH_LIVE_CRUISES_SCHEMA])
+# Tool-enabled LLM for the Inventory Agent. Bind the LangChain tool object (NOT a
+# hand-written JSON dict — that was not registered reliably, leaving the model
+# with no tool to call and answering from memory instead).
+inventory_llm = llm.bind_tools([search_live_cruises_tool])
+
+print(f"[startup] inventory agent tools: {[search_live_cruises_tool.name]}")
 
 # Appended to EVERY agent prompt. Prompts are the soft layer; app/guardrails.py
 # enforces the same rules in code (links and prices are stripped regardless).
@@ -110,6 +121,20 @@ async def inventory_node(state: AgentState):
     # We invoke the tool-bound LLM. If it emits a tool call, the graph routes to
     # tool_execution_node, then back here with the results in the history.
     response = await inventory_llm.ainvoke([sys_msg] + state["messages"])
+
+    # Observability: whether the model actually asked for a search is the single
+    # most useful fact when the chat starts answering from memory again.
+    calls = getattr(response, "tool_calls", None) or []
+    if calls:
+        print(f"[inventory] model requested: "
+              f"{[(c.get('name'), c.get('args')) for c in calls]}")
+    else:
+        already_searched = any(
+            getattr(m, "type", None) == "tool" and getattr(m, "name", "") == "search_live_cruises"
+            for m in state["messages"]
+        )
+        print(f"[inventory] NO tool call this turn "
+              f"(search already run in this thread: {already_searched})")
     return {"messages": [response]}
 
 async def _run_tool_call(tool_call) -> ToolMessage:

@@ -1,10 +1,11 @@
 import json
 import os
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
+from pydantic import BaseModel, Field
 
 from app.guardrails import scrub_prices, strip_links
 
@@ -101,54 +102,55 @@ def submit_booking_lead(full_name: str, email: str, cruise_id: str,
 # Live web search (function calling)
 # ---------------------------------------------------------------------------
 #
-# 1. TOOL SCHEMA — registered with the LLM via `llm.bind_tools([...])`. This is
-#    the exact function declaration the model sees; it decides when to call it
-#    and fills in the arguments from the guest's message (e.g. "Search for a
-#    Caribbean cruise for July 2025" -> destination="Caribbean", month="July",
-#    year=2025).
+# 1. TOOL DEFINITION — registered with the LLM via `llm.bind_tools([...])`. The
+#    model decides when to call it and fills in the arguments from the guest's
+#    message (e.g. "Search for a Caribbean cruise for July 2027" ->
+#    destination="Caribbean", month="July", year=2027).
+#
+#    This is a StructuredTool built from a Pydantic schema, matching how every
+#    other tool here is defined. It previously was a hand-written JSON dict,
+#    which langchain-google-genai did not reliably register — the model was
+#    never offered the tool and answered from its own knowledge instead, so the
+#    chat silently stopped searching. Keep tools as LangChain objects.
 _MONTH_NAMES = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 ]
 
-SEARCH_LIVE_CRUISES_SCHEMA = {
-    "name": "search_live_cruises",
-    "description": (
-        "Search the live web for real cruise sailings and itineraries for a "
-        "destination in a specific month and year. Call this whenever "
-        "the guest asks to find, search for or look up cruises. Do not call it "
-        "until the destination, month and year are all known."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "destination": {
-                "type": "string",
-                "description": (
-                    "Cruise region or destination, e.g. 'Caribbean', "
-                    "'Mediterranean', 'Alaska', 'Northern Europe'."
-                ),
-            },
-            "month": {
-                "type": "string",
-                "enum": _MONTH_NAMES,
-                "description": "Full English name of the month the guest wants to sail.",
-            },
-            "year": {
-                "type": "integer",
-                "description": "Four-digit sailing year, e.g. 2026.",
-            },
-            "cruise_line": {
-                "type": "string",
-                "description": (
-                    "Optional. Only set if the guest named a cruise line, e.g. "
-                    "'Royal Caribbean', 'Celebrity Cruises', 'Virgin Voyages'."
-                ),
-            },
-        },
-        "required": ["destination", "month", "year"],
-    },
-}
+MonthName = Literal[
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+class SearchLiveCruisesInput(BaseModel):
+    """Arguments for a live cruise search."""
+
+    destination: str = Field(
+        description=(
+            "Cruise region or destination, e.g. 'Caribbean', 'Mediterranean', "
+            "'Alaska', 'Mexican Riviera', 'Northern Europe'."
+        )
+    )
+    month: MonthName = Field(
+        description="Full English name of the month the guest wants to sail."
+    )
+    year: int = Field(description="Four-digit sailing year, e.g. 2027.")
+    cruise_line: Optional[str] = Field(
+        default=None,
+        description=(
+            "Only set if the guest named a cruise line, e.g. 'Royal Caribbean', "
+            "'Celebrity Cruises', 'Virgin Voyages'."
+        ),
+    )
+
+
+SEARCH_LIVE_CRUISES_DESCRIPTION = (
+    "Search the live web for real cruise sailings and itineraries for a "
+    "destination in a specific month and year. Call this whenever the guest asks "
+    "to find, search for, look up or hear about cruises to a place. Do not call "
+    "it until the destination, month and year are all known."
+)
 
 TAVILY_URL = "https://api.tavily.com/search"
 MAX_RESULTS = 5
@@ -263,3 +265,14 @@ async def search_live_cruises(destination: str, month: str, year: int,
                  "not mention websites, links or prices. Route the guest to their "
                  "Horizon Voyages advisor."),
     })
+
+
+# The LangChain tool object the Inventory agent binds. `coroutine=` points at the
+# async implementation above, so the model-facing schema and the executed code can
+# never drift apart.
+search_live_cruises_tool = StructuredTool.from_function(
+    coroutine=search_live_cruises,
+    name="search_live_cruises",
+    description=SEARCH_LIVE_CRUISES_DESCRIPTION,
+    args_schema=SearchLiveCruisesInput,
+)
