@@ -136,13 +136,17 @@ class SearchLiveCruisesInput(BaseModel):
         description="Full English name of the month the guest wants to sail."
     )
     year: int = Field(description="Four-digit sailing year, e.g. 2027.")
-    cruise_line: Optional[str] = Field(
-        default=None,
+    cruise_line: str = Field(
+        default="",
         description=(
             "Only set if the guest named a cruise line, e.g. 'Royal Caribbean', "
-            "'Celebrity Cruises', 'Virgin Voyages'."
+            "'Celebrity Cruises', 'Virgin Voyages'. Leave empty otherwise."
         ),
     )
+    # NOTE: deliberately `str` with an empty default, NOT Optional[str].
+    # Pydantic renders Optional as {"anyOf": [{"type":"string"},{"type":"null"}]},
+    # and Gemini's function-declaration API rejects anyOf — the whole request
+    # fails with a 400 before the model ever sees the tool.
 
 
 SEARCH_LIVE_CRUISES_DESCRIPTION = (

@@ -120,7 +120,17 @@ async def inventory_node(state: AgentState):
     
     # We invoke the tool-bound LLM. If it emits a tool call, the graph routes to
     # tool_execution_node, then back here with the results in the history.
-    response = await inventory_llm.ainvoke([sys_msg] + state["messages"])
+    #
+    # If the tool-bound call fails (a schema the provider rejects, a transient
+    # provider error), answer WITHOUT tools rather than failing the whole turn —
+    # a guest getting general cruise advice beats a guest getting an error. The
+    # log line is loud so this degradation is never silent.
+    try:
+        response = await inventory_llm.ainvoke([sys_msg] + state["messages"])
+    except Exception as exc:  # noqa: BLE001
+        print(f"[inventory] TOOL-BOUND CALL FAILED ({exc!r}); "
+              f"retrying without tools. Live search is DOWN until this is fixed.")
+        response = await llm.ainvoke([sys_msg] + state["messages"])
 
     # Observability: whether the model actually asked for a search is the single
     # most useful fact when the chat starts answering from memory again.
