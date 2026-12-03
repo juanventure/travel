@@ -410,14 +410,24 @@ if (chatToggle && chatWindow) {
     const thoughtMsg = appendMessage('Thinking...', 'ai-msg thought-msg');
 
     // Streams one exchange. Returns true on success.
+    // If the stream closes without ever delivering a message, something failed
+    // server-side mid-stream — throw so the catch below shows the guest an
+    // error rather than leaving "Thinking..." on screen forever.
     const stream = async (token) => {
+      let gotMessage = false;
       for await (const chunk of chatClient.sendMessage(text, token)) {
         if (chunk.type === 'thought') {
           thoughtMsg.querySelector('.msg-content').textContent = chunk.content;
         } else if (chunk.type === 'message') {
+          gotMessage = true;
           thoughtMsg.remove();
           appendMessage(chunk.content, 'ai-msg');
         }
+      }
+      if (!gotMessage) {
+        const err = new Error('Stream ended with no reply');
+        err.status = 0;
+        throw err;
       }
       return true;
     };
