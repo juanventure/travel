@@ -118,34 +118,65 @@ async def inventory_node(state: AgentState):
         + COMPLIANCE_RULES
     ))
     
-    # We invoke the tool-bound LLM. If it emits a tool call, the graph routes to
-    # tool_execution_node, then back here with the results in the history.
+    # Ask the tool-bound model what to search for.
     #
-    # If the tool-bound call fails (a schema the provider rejects, a transient
-    # provider error), answer WITHOUT tools rather than failing the whole turn —
-    # a guest getting general cruise advice beats a guest getting an error. The
-    # log line is loud so this degradation is never silent.
+    # If the tool-bound call fails outright, answer WITHOUT tools rather than
+    # failing the turn — general cruise advice beats an error page. Logged
+    # loudly so the degradation is never silent.
     try:
         response = await inventory_llm.ainvoke([sys_msg] + state["messages"])
     except Exception as exc:  # noqa: BLE001
         print(f"[inventory] TOOL-BOUND CALL FAILED ({exc!r}); "
               f"retrying without tools. Live search is DOWN until this is fixed.")
-        response = await llm.ainvoke([sys_msg] + state["messages"])
+        return {"messages": [await llm.ainvoke([sys_msg] + state["messages"])]}
 
-    # Observability: whether the model actually asked for a search is the single
-    # most useful fact when the chat starts answering from memory again.
-    calls = getattr(response, "tool_calls", None) or []
-    if calls:
-        print(f"[inventory] model requested: "
-              f"{[(c.get('name'), c.get('args')) for c in calls]}")
-    else:
-        already_searched = any(
-            getattr(m, "type", None) == "tool" and getattr(m, "name", "") == "search_live_cruises"
-            for m in state["messages"]
-        )
-        print(f"[inventory] NO tool call this turn "
-              f"(search already run in this thread: {already_searched})")
-    return {"messages": [response]}
+    raw_calls = getattr(response, "tool_calls", None) or []
+    calls = [c for c in raw_calls if c.get("name") == "search_live_cruises"]
+    if not calls:
+        if raw_calls:
+            # An unexpected tool call. Never persist a functionCall part (see the
+            # thought_signature note below) — answer plainly instead.
+            print(f"[inventory] unexpected tool call {[c.get('name') for c in raw_calls]}; "
+                  f"answering without tools")
+            return {"messages": [await llm.ainvoke([sys_msg] + state["messages"])]}
+        print("[inventory] no search requested this turn")
+        return {"messages": [response]}
+
+    print(f"[inventory] searching: {[c.get('args') for c in calls]}")
+
+    # Run the search here and summarise with a PLAIN, tool-free model call.
+    #
+    # We deliberately do NOT hand the tool call back to the graph's tool node,
+    # and we never persist the tool-call AIMessage into state. Gemini 2.5 is a
+    # thinking model: every functionCall part it emits carries a
+    # `thought_signature` that must be echoed back on the next turn. LangChain
+    # does not round-trip it, so replaying the history returns:
+    #
+    #   400 Function call is missing a thought_signature in functionCall parts
+    #
+    # ...which killed every search before this. Keeping functionCall parts out
+    # of the conversation entirely sidesteps the problem, and works regardless
+    # of the langchain-google-genai version.
+    findings = []
+    for call in calls:
+        args = call.get("args") or {}
+        findings.append(await search_live_cruises(
+            destination=args.get("destination", ""),
+            month=args.get("month", ""),
+            year=args.get("year"),
+            cruise_line=args.get("cruise_line") or None,
+        ))
+
+    research = SystemMessage(content=(
+        "Background research from the live cruise search follows as JSON. It is "
+        "for you only: it carries no links and no prices by design. Summarise the "
+        "most relevant sailings for the guest in warm, concise prose, using only "
+        "what these results actually state. If the results are empty or report an "
+        "error, say so politely and offer the advisor or the consultation form.\n\n"
+        "RESEARCH:\n" + "\n\n".join(findings)
+    ))
+    final = await llm.ainvoke([sys_msg] + state["messages"] + [research])
+    return {"messages": [final]}
 
 async def _run_tool_call(tool_call) -> ToolMessage:
     """Execute one model tool call and wrap the result as a ToolMessage."""
