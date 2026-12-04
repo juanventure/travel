@@ -167,15 +167,20 @@ async def inventory_node(state: AgentState):
             cruise_line=args.get("cruise_line") or None,
         ))
 
-    research = SystemMessage(content=(
-        "Background research from the live cruise search follows as JSON. It is "
-        "for you only: it carries no links and no prices by design. Summarise the "
-        "most relevant sailings for the guest in warm, concise prose, using only "
-        "what these results actually state. If the results are empty or report an "
-        "error, say so politely and offer the advisor or the consultation form.\n\n"
-        "RESEARCH:\n" + "\n\n".join(findings)
+    # Fold the research INTO the system message rather than appending a second
+    # one. langchain-google-genai only accepts a SystemMessage at position 0 and
+    # raises "Unexpected message with type SystemMessage at the position N" for
+    # any other placement.
+    briefed = SystemMessage(content=(
+        sys_msg.content
+        + "\n\nBackground research from the live cruise search follows as JSON. "
+        "It is for you only: it carries no links and no prices by design. "
+        "Summarise the most relevant sailings for the guest in warm, concise "
+        "prose, using only what these results actually state. If the results are "
+        "empty or report an error, say so politely and offer the advisor or the "
+        "consultation form.\n\nRESEARCH:\n" + "\n\n".join(findings)
     ))
-    final = await llm.ainvoke([sys_msg] + state["messages"] + [research])
+    final = await llm.ainvoke([briefed] + state["messages"])
     return {"messages": [final]}
 
 async def _run_tool_call(tool_call) -> ToolMessage:
